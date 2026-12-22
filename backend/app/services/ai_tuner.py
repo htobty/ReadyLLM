@@ -383,13 +383,18 @@ def list_active_jobs(target_id: str) -> list:
 
 
 def start_ai_tune(target_id: str, model: str, ctx_size: int,
-                  goal: str, user_desc: str) -> dict:
+                  goal: str, user_desc: str,
+                  gpu_device: Optional[str] = None) -> dict:
     """启动 AI Agent 调优任务"""
+    from dataclasses import replace as _dc_replace
+    from .collectors import sanitize_gpu_device
     # 后台线程不继承请求上下文，先捕获发起时的界面语言，进 worker 再设回去
     lang = get_lang()
     target = get_target(target_id)
     if not target:
         return {"ok": False, "message": L("tune.err.no_target")}
+    if gpu_device is not None:
+        target = _dc_replace(target, gpu_device=sanitize_gpu_device(gpu_device))
     if not target.engine_path:
         return {"ok": False, "message": L("tune.ai.err.no_engine")}
     if getattr(target, "engine_type", "llama_cpp") != "llama_cpp":
@@ -399,11 +404,12 @@ def start_ai_tune(target_id: str, model: str, ctx_size: int,
     if not cfg.get("api_url"):
         return {"ok": False, "message": L("tune.ai.err.no_api")}
 
+    eff_gpu_device = sanitize_gpu_device(getattr(target, "gpu_device", ""))
     job_id = uuid.uuid4().hex[:8]
     with _LOCK:
         _JOBS[job_id] = {
             "job_id": job_id, "target_id": target_id, "model": model,
-            "ctx_size": ctx_size, "goal": goal,
+            "ctx_size": ctx_size, "goal": goal, "gpu_device": eff_gpu_device,
             "status": "running", "logs": [], "rounds": [],
             "best": None, "error": "",
         }
@@ -434,6 +440,8 @@ def start_ai_tune(target_id: str, model: str, ctx_size: int,
             _append_log(job_id, L("tune.ai.log.hw",
                                   gpu=hardware.get("gpu", {}).get("name", "?"),
                                   model=model, size=model_size_gb, ctx=ctx_size))
+            if eff_gpu_device:
+                _append_log(job_id, L("tune.log.gpu_device", device=eff_gpu_device))
 
             # ===== 新架构：确定性生成器出基线 → 实测 → 喂给 LLM =====
             gpu_info = hardware.get("gpu", {})

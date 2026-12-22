@@ -24,7 +24,7 @@ from ..models.target import (
     Target, load_targets, upsert_target, delete_target, get_target,
 )
 from ..services.executor import make_executor
-from ..services.collectors import detect_hardware
+from ..services.collectors import detect_hardware, list_gpu_devices
 from ..services import installer
 from ..services.i18n import L, get_lang
 
@@ -46,6 +46,8 @@ class TargetRequest(BaseModel):
     service_port: int = 8080
     # llama.cpp 的 GPU 后端：auto / cuda / rocm / vulkan / cpu（auto 按显卡厂商与系统推断）
     llama_backend: str = "auto"
+    # 指定推理与调优使用的 GPU 设备（如 Vulkan1 / CUDA0 / ROCm0 / 0）；空串表示自动
+    gpu_device: str = ""
     id: Optional[str] = None
     name: str = "本机"
 
@@ -106,6 +108,37 @@ def check_engine(target_id: str):
     executor = make_executor(target)
     try:
         return installer.detect_engine(executor, target)
+    finally:
+        executor.close()
+
+
+@router.get("/{target_id}/devices")
+def get_target_devices(target_id: str):
+    """枚举目标机可用 GPU 设备（优先 llama-server --list-devices，回退多卡系统探测）。"""
+    target = get_target(target_id)
+    if not target:
+        return {"ok": False, "devices": [], "message": L("target.not_found")}
+    executor = make_executor(target)
+    try:
+        return list_gpu_devices(executor, target)
+    except Exception as e:
+        return {"ok": False, "devices": [], "message": str(e)}
+    finally:
+        executor.close()
+
+
+@router.post("/devices")
+def probe_devices(req: TargetRequest):
+    """按表单当前配置探测可用 GPU 设备（不落盘，支持保存前预览可选 GPU）。"""
+    data = req.model_dump()
+    data.pop("id", None)
+    data.pop("name", None)
+    target = Target(**data)
+    executor = make_executor(target)
+    try:
+        return list_gpu_devices(executor, target)
+    except Exception as e:
+        return {"ok": False, "devices": [], "message": str(e)}
     finally:
         executor.close()
 

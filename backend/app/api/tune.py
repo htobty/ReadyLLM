@@ -23,6 +23,8 @@ class TuneRequest(BaseModel):
     # 试启动预检：默认关。关闭时校准值只作参考、不拦截（实测校准值不稳，
     # 拦错的代价比放过更高）；开启后每组候选先真启动一次，起得来才参赛。
     vram_precheck: bool = False
+    # 本次调优指定的 GPU 设备（如 Vulkan1 / CUDA0 / ROCm0）；None 则沿用目标机配置
+    gpu_device: Optional[str] = None
 
 
 @router.post("/start")
@@ -31,6 +33,7 @@ def start(req: TuneRequest):
     return tuner.start_tune(
         req.target_id, req.model, req.ctx_size, req.goal,
         req.baseline_cfg, req.model_size_gb, req.vram_precheck,
+        req.gpu_device,
     )
 
 

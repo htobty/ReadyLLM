@@ -46,7 +46,12 @@ class LlamaCppAdapter(EngineAdapter):
             return "FOUND" in result.stdout
 
     def start(self, params: StartParams) -> tuple[bool, str]:
-        args = params.extra_args or list(DEFAULT_ARGS)
+        args = list(params.extra_args) if params.extra_args else list(DEFAULT_ARGS)
+        # 注入指定 GPU 设备（如 --device Vulkan1 / CUDA0 / ROCm0），用户已在参数里显式指定则尊重用户
+        from .collectors import sanitize_gpu_device
+        gpu_dev = sanitize_gpu_device(getattr(self.target, "gpu_device", ""))
+        if gpu_dev and not any(a in ("--device", "-dev") or a.startswith("--device=") for a in args):
+            args = args + ["--device", gpu_dev]
         # 注入端口
         if "--port" not in " ".join(args):
             args = args + ["--port", str(self.target.service_port)]

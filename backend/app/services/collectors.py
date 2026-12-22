@@ -554,43 +554,67 @@ def _detect_memory_static(executor: Executor, target: Target) -> dict:
 def _detect_gpu_windows(executor: Executor, target: Target) -> dict:
     """Windows 上非 NVIDIA 显卡（AMD/Intel）的静态识别。
 
-    nvidia-smi 只覆盖 NVIDIA，其余厂商没有等价的命令行工具，改用 WMI 列显示
-    适配器取名称与驱动版本。显存优先读注册表 HardwareInformation.qwMemorySize
-    （64 位），因为 Win32_VideoController.AdapterRAM 是 uint32，显存超过 4GB 会
-    回绕成 0 或小值——16GB 级别的卡正好踩中这个坑。剩余显存拿不到，留 0。
-    多适配器（如集显 + 独显）时取显存最大的一块，与「跑模型的那块」一致。
+    多卡时优先按 PNPDeviceID / DriverDesc 匹配注册表每块卡自己的
+    HardwareInformation.qwMemorySize（64 位），避免旧做法取全局最大值导致
+    两张异构卡显存串值；取不到再回落 32 位 AdapterRAM。
+    """
+    gpus = _list_windows_wmi_gpus(executor)
+    if not gpus:
+        return None
+    best = max(gpus, key=lambda g: g.get("total_memory_gb", 0))
+    return {
+        "name": best["name"],
+        "total_memory_gb": best["total_memory_gb"],
+        "free_memory_gb": 0,
+        "driver": best.get("driver", ""),
+        "vendor": best.get("vendor", "other"),
+    }
+
+
+def _list_windows_wmi_gpus(executor: Executor) -> list:
+    """枚举 Windows 上所有物理显示适配器（排除虚拟/远程显示适配器）。
+
+    逐卡关联注册表 Display Class 子项的 qwMemorySize（通过 MatchingDeviceId
+    前缀匹配 PNPDeviceID，其次 DriverDesc 匹配 Name），解决 Win32_VideoController
+    .AdapterRAM uint32 4GB 溢出与多卡显存串值问题。
     """
     result = executor.run(_ps(
-        "$ad=Get-CimInstance Win32_VideoController | "
-        "Where-Object { $_.Name -notmatch 'Basic Display|Remote Display|Virtual' }; "
-        f"$m=(Get-ChildItem '{_WIN_DISPLAY_CLASS}' | "
-        "ForEach-Object { (Get-ItemProperty $_.PSPath -Name "
-        "'HardwareInformation.qwMemorySize' -ErrorAction SilentlyContinue)"
-        ".'HardwareInformation.qwMemorySize' } | Measure-Object -Maximum).Maximum; "
-        "$i=0; "
+        "$regs = Get-ChildItem '" + _WIN_DISPLAY_CLASS + "' -ErrorAction SilentlyContinue | ForEach-Object { "
+        "  $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; "
+        "  [PSCustomObject]@{ Desc=$p.DriverDesc; Match=$p.MatchingDeviceId; Mem=$p.'HardwareInformation.qwMemorySize' } "
+        "}; "
+        "$ad = Get-CimInstance Win32_VideoController | "
+        "Where-Object { $_.Name -notmatch 'Basic Display|Remote Display|Virtual|Parsec|IddSample' }; "
+        "$i = 0; "
         "foreach ($v in $ad) { "
-        "Write-Output ('GPU' + $i + '_NAME=' + $v.Name); "
-        "Write-Output ('GPU' + $i + '_VENDOR=' + $v.AdapterCompatibility); "
-        "Write-Output ('GPU' + $i + '_DRIVER=' + $v.DriverVersion); "
-        "Write-Output ('GPU' + $i + '_MEM=' + $m); "
-        "$i++ }"
+        "  $pnp = ($v.PNPDeviceID -replace '\\\\[^\\\\]+$','').ToLower(); "
+        "  $r = $regs | Where-Object { $_.Match -and $pnp.StartsWith($_.Match.ToLower()) } | Select-Object -First 1; "
+        "  if (-not $r) { $r = $regs | Where-Object { $_.Desc -eq $v.Name } | Select-Object -First 1 } "
+        "  $mem = if ($r -and $r.Mem) { $r.Mem } else { $v.AdapterRAM }; "
+        "  Write-Output ('GPU' + $i + '_NAME=' + $v.Name); "
+        "  Write-Output ('GPU' + $i + '_VENDOR=' + $v.AdapterCompatibility); "
+        "  Write-Output ('GPU' + $i + '_DRIVER=' + $v.DriverVersion); "
+        "  Write-Output ('GPU' + $i + '_MEM=' + $mem); "
+        "  $i++ "
+        "}"
     ), timeout=20)
     kv = _parse_kv_lines(result.stdout)
-    best = None
-    for i in range(10):  # 适配器数量有上限，逐个比对取显存最大的一块
+    gpus = []
+    for i in range(16):
         name = kv.get(f"GPU{i}_NAME", "").strip()
         if not name:
             continue
         mem_gb = _parse_mem_bytes(kv.get(f"GPU{i}_MEM", ""))
-        if best is None or mem_gb > best["total_memory_gb"]:
-            best = {
-                "name": name,
-                "total_memory_gb": mem_gb,
-                "free_memory_gb": 0,
-                "driver": (kv.get(f"GPU{i}_DRIVER", "") or "").strip(),
-                "vendor": _normalize_gpu_vendor(kv.get(f"GPU{i}_VENDOR", "")),
-            }
-    return best
+        vendor = _normalize_gpu_vendor(kv.get(f"GPU{i}_VENDOR", "") or name)
+        gpus.append({
+            "index": i,
+            "name": name,
+            "total_memory_gb": mem_gb,
+            "free_memory_gb": 0.0,
+            "driver": (kv.get(f"GPU{i}_DRIVER", "") or "").strip(),
+            "vendor": vendor,
+        })
+    return gpus
 
 
 # ==================== GPU（Linux sysfs） ====================
@@ -772,6 +796,272 @@ def _detect_disk(executor: Executor, target: Target) -> dict:
             return {}
 
 
+# ==================== 多 GPU 设备枚举与选卡 ====================
+
+_GPU_DEV_RE = re.compile(r"^[A-Za-z0-9_,.:/-]{1,128}$")
+
+
+def sanitize_gpu_device(val: str) -> str:
+    """校验并清洗 gpu_device 字段，仅放行设备标识字符，防止命令注入。"""
+    s = (val or "").strip()
+    if not s or not _GPU_DEV_RE.match(s):
+        return ""
+    return s
+
+
+def gpu_device_to_cuda_indices(val: str) -> str:
+    """将 gpu_device 规整为 CUDA_VISIBLE_DEVICES 索引串（如 'CUDA1' -> '1', '0,1' -> '0,1'）。
+
+    对非 CUDA 标识（如 Vulkan1 / ROCm0）返回空串，避免错误注入到 CUDA 环境变量。
+    """
+    s = sanitize_gpu_device(val)
+    if not s:
+        return ""
+    parts = []
+    for tok in s.split(","):
+        t = tok.strip()
+        if not t:
+            continue
+        if t.isdigit():
+            parts.append(t)
+            continue
+        m = re.match(r"^cuda(\d+)$", t, re.IGNORECASE)
+        if m:
+            parts.append(m.group(1))
+            continue
+        return ""
+    return ",".join(parts)
+
+
+def _infer_vendor_from_text(text: str) -> str:
+    s = (text or "").lower()
+    if any(k in s for k in ("nvidia", "geforce", "rtx", "gtx", "quadro", "tesla", "cuda")):
+        return "nvidia"
+    if any(k in s for k in ("amd", "radeon", "rocm", "ati", "ryzen")):
+        return "amd"
+    if any(k in s for k in ("intel", "arc ", "uhd", "iris", "sycl")):
+        return "intel"
+    if any(k in s for k in ("apple", "metal")):
+        return "apple"
+    return "other"
+
+
+def parse_llama_list_devices(output: str) -> list:
+    """解析 `llama-server --list-devices` 的输出。
+
+    典型格式：
+        Available devices:
+          Vulkan0: NVIDIA GeForce RTX 4090 (24564 MiB, 22000 MiB free)
+          Vulkan1: AMD Radeon RX 7900 XTX (24560 MiB, 24000 MiB free)
+          CUDA0: NVIDIA GeForce RTX 4090 (24564 MiB, 22000 MiB free)
+          ROCm0: AMD Radeon RX 7900 XTX (24560 MiB, 24000 MiB free)
+          Metal: Apple M3 Max (65536 MiB, 52000 MiB free)
+    """
+    if not output:
+        return []
+    lines = output.splitlines()
+    start_idx = 0
+    for idx, line in enumerate(lines):
+        if "available devices" in line.lower():
+            start_idx = idx + 1
+            break
+
+    devices = []
+    seen = set()
+    # 匹配形如 "  Vulkan1: AMD Radeon RX 7900 XTX (24560 MiB, 24000 MiB free)"
+    # 或无括号的 "  CPU: ..."
+    line_re = re.compile(
+        r"^\s*([A-Za-z][A-Za-z0-9_.:/-]*)\s*:\s*(.+?)\s*$"
+    )
+    mem_re = re.compile(
+        r"\(\s*([\d.]+)\s*MiB(?:\s*,\s*([\d.]+)\s*MiB\s*free)?\s*\)\s*$",
+        re.IGNORECASE,
+    )
+    for line in lines[start_idx:]:
+        m = line_re.match(line)
+        if not m:
+            continue
+        dev_id = m.group(1).strip()
+        rest = m.group(2).strip()
+        # 过滤 ggml 初始化日志行（例如 "Device 0: ..."、"ggml_cuda_init: ..."）
+        if dev_id.lower().startswith(("ggml_", "device", "available", "load_backend")):
+            continue
+        if dev_id in seen:
+            continue
+        total_gb = 0.0
+        free_gb = 0.0
+        mm = mem_re.search(rest)
+        if mm:
+            try:
+                total_gb = round(float(mm.group(1)) / 1024.0, 1)
+                if mm.group(2):
+                    free_gb = round(float(mm.group(2)) / 1024.0, 1)
+            except ValueError:
+                pass
+            name = rest[:mm.start()].strip()
+        else:
+            name = rest
+        seen.add(dev_id)
+        devices.append({
+            "id": dev_id,
+            "name": name,
+            "vendor": _infer_vendor_from_text(f"{dev_id} {name}"),
+            "total_memory_gb": total_gb,
+            "free_memory_gb": free_gb,
+            "source": "llama-server",
+            "selectable": True,
+        })
+    return devices
+
+
+def _list_nvidia_smi_gpus(executor: Executor, engine_type: str = "llama_cpp") -> list:
+    """用 nvidia-smi 枚举全部 NVIDIA 卡（支持多卡多行）。"""
+    r = executor.run(
+        "nvidia-smi --query-gpu=index,name,memory.total,memory.free "
+        "--format=csv,noheader,nounits",
+        timeout=8,
+    )
+    if not r.ok or not r.stdout:
+        return []
+    devices = []
+    for line in r.stdout.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 4 or not parts[0].isdigit():
+            continue
+        idx = parts[0]
+        try:
+            total_gb = round(float(parts[2]) / 1024.0, 1)
+            free_gb = round(float(parts[3]) / 1024.0, 1)
+        except ValueError:
+            total_gb, free_gb = 0.0, 0.0
+        dev_id = idx if engine_type == "vllm" else f"CUDA{idx}"
+        devices.append({
+            "id": dev_id,
+            "name": parts[1],
+            "vendor": "nvidia",
+            "total_memory_gb": total_gb,
+            "free_memory_gb": free_gb,
+            "source": "nvidia-smi",
+            "selectable": True,
+        })
+    return devices
+
+
+def list_gpu_devices(executor: Executor, target: Target) -> dict:
+    """枚举目标机全部可用 GPU 设备，支持异构多卡（如 Windows NVIDIA + AMD）。
+
+    策略：
+    1) llama_cpp 且已配置 engine_path：优先跑 `llama-server --list-devices`，
+       它直接返回该二进制真正可见的设备 ID（如 Vulkan0/Vulkan1/CUDA0/ROCm0）
+       和每张卡的真实总/可用显存，是选卡最权威的依据。
+    2) 若引擎尚未安装或 `--list-devices` 不可用（或非 llama_cpp 引擎）：
+       合并 `nvidia-smi` 全部 N 卡与 OS 原生接口（Windows WMI / Linux sysfs）
+       中的非 N 卡，避免 N 卡存在时屏蔽 AMD/Intel 卡。
+    """
+    from .i18n import L
+    engine_type = getattr(target, "engine_type", "llama_cpp") or "llama_cpp"
+    devices = []
+    source = ""
+    hint = ""
+
+    if engine_type == "llama_cpp" and (target.engine_path or "").strip():
+        exe = target.engine_path.strip()
+        cmd = f'"{exe}" --list-devices' if target.os == "windows" else f'"{exe}" --list-devices 2>&1'
+        r = executor.run(cmd, timeout=15)
+        combined = "\n".join(x for x in (r.stdout, r.stderr) if x)
+        parsed = parse_llama_list_devices(combined)
+        if parsed:
+            devices = parsed
+            source = "llama-server"
+
+    # 回退：系统级全卡枚举（不因 nvidia-smi 命中而跳过 AMD/Intel 卡）
+    if not devices:
+        nv = _list_nvidia_smi_gpus(executor, engine_type=engine_type)
+        devices.extend(nv)
+        source = "nvidia-smi" if nv else ""
+
+        if target.os == "windows":
+            wmi_gpus = _list_windows_wmi_gpus(executor)
+            non_nv_idx = 0
+            for g in wmi_gpus:
+                if g["vendor"] == "nvidia" and nv:
+                    continue
+                if engine_type == "llama_cpp":
+                    # 未跑 --list-devices 时给出提示性 Vulkan 设备占位（标注 selectable=False 引导切后端/安装）
+                    dev_id = f"Vulkan{len(devices)}" if g["vendor"] != "nvidia" else f"CUDA{non_nv_idx}"
+                else:
+                    dev_id = str(len(devices))
+                devices.append({
+                    "id": dev_id,
+                    "name": g["name"],
+                    "vendor": g["vendor"],
+                    "total_memory_gb": g["total_memory_gb"],
+                    "free_memory_gb": 0.0,
+                    "source": "wmi",
+                    "selectable": engine_type != "llama_cpp",
+                })
+                non_nv_idx += 1
+            if wmi_gpus and not source:
+                source = "wmi"
+        elif target.os == "linux":
+            sysfs = _linux_sysfs_gpus(executor)
+            names = _linux_lspci_names(executor) if sysfs else {}
+            for g in sysfs:
+                if g["vendor"] == "nvidia" and nv:
+                    continue
+                dev_id = f"Vulkan{len(devices)}" if engine_type == "llama_cpp" else str(len(devices))
+                devices.append({
+                    "id": dev_id,
+                    "name": names.get(g["addr"]) or f'{g["vendor"].upper()} GPU',
+                    "vendor": g["vendor"],
+                    "total_memory_gb": g["vram_gb"],
+                    "free_memory_gb": 0.0,
+                    "source": "sysfs",
+                    "selectable": engine_type != "llama_cpp",
+                })
+            if sysfs and not source:
+                source = "sysfs"
+
+    # 异构双卡提示：如果当前 llama-server 是 CUDA 构建，只列出了 CUDA0（看不到 AMD 卡），
+    # 顺手检查 OS 是否还插着 AMD/Intel 卡，并给出清晰可执行的引导文案
+    if engine_type == "llama_cpp":
+        has_non_nv_in_list = any(d["vendor"] in ("amd", "intel") for d in devices)
+        only_cuda = source == "llama-server" and devices and all(
+            d["id"].lower().startswith("cuda") for d in devices
+        )
+        if only_cuda:
+            extra_non_nv = []
+            if target.os == "windows":
+                extra_non_nv = [g for g in _list_windows_wmi_gpus(executor) if g["vendor"] in ("amd", "intel")]
+            elif target.os == "linux":
+                extra_non_nv = [g for g in _linux_sysfs_gpus(executor) if g["vendor"] in ("amd", "intel")]
+            if extra_non_nv:
+                hint = L("gpu.hint.cuda_build_has_amd")
+        elif has_non_nv_in_list and source != "llama-server":
+            hint = L("gpu.hint.need_vulkan_or_rocm")
+
+    return {
+        "ok": True,
+        "source": source or "none",
+        "devices": devices,
+        "hint": hint,
+    }
+
+
+def resolve_selected_gpu(executor: Executor, target: Target) -> dict:
+    """根据 target.gpu_device 匹配对应的单卡信息；未指定或找不到返回 None。"""
+    wanted = sanitize_gpu_device(getattr(target, "gpu_device", ""))
+    if not wanted:
+        return None
+    # 多卡逗号分隔时取第一张作为主卡代表（与单卡预检口径一致）
+    first_id = wanted.split(",")[0].strip().lower()
+    info = list_gpu_devices(executor, target)
+    for d in info.get("devices", []):
+        if (d.get("id") or "").strip().lower() == first_id:
+            return d
+    return None
+
+
 def detect_gpu_vendor(executor: Executor, target: Target) -> str:
     """只取显卡厂商（nvidia / amd / intel / other），供选择 llama.cpp 构建用
 
@@ -788,7 +1078,18 @@ def detect_gpu_vendor(executor: Executor, target: Target) -> str:
 def detect_hardware(executor: Executor, target: Target) -> dict:
     """完整硬件检测"""
     info = {}
-    info["gpu"] = _detect_gpu_static(executor, target)
+    selected = resolve_selected_gpu(executor, target) if getattr(target, "gpu_device", "") else None
+    if selected:
+        info["gpu"] = {
+            "id": selected.get("id", ""),
+            "name": selected.get("name", ""),
+            "total_memory_gb": selected.get("total_memory_gb", 0),
+            "free_memory_gb": selected.get("free_memory_gb", 0),
+            "driver": "",
+            "vendor": selected.get("vendor", "other"),
+        }
+    else:
+        info["gpu"] = _detect_gpu_static(executor, target)
     info["cpu"] = _detect_cpu_static(executor, target)
     info["memory"] = _detect_memory_static(executor, target)
     info["disk"] = _detect_disk(executor, target)

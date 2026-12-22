@@ -48,6 +48,12 @@ class Target:
     # Intel->vulkan，Apple->metal，识别不到->cpu）；显式指定则优先生效
     llama_backend: str = "auto"
 
+    # 指定推理与调优使用的 GPU 设备（多卡/异构双卡场景，如 Windows NVIDIA + AMD）：
+    #   llama_cpp: 填 `llama-server --list-devices` 返回的设备 ID（如 Vulkan1 / ROCm0 / CUDA0）
+    #   vllm:      填 CUDA_VISIBLE_DEVICES 索引（如 0 / 1 / 0,1）
+    # 留空表示自动使用默认/全部可用设备
+    gpu_device: str = ""
+
     # 推理服务监听端口
     service_port: int = 8080
 

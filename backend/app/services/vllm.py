@@ -65,8 +65,17 @@ class VLLMAdapter(EngineAdapter):
         model = params.model_path
         cmd = f'{self._vllm_cmd()} serve "{model}" {args_str}'
 
+        # 指定 GPU 设备时注入 CUDA_VISIBLE_DEVICES（兼容 "0"、"0,1" 或 "CUDA1" 形式）
+        from .collectors import sanitize_gpu_device, gpu_device_to_cuda_indices
+        gpu_dev = sanitize_gpu_device(getattr(self.target, "gpu_device", ""))
+        env_prefix = ""
+        if gpu_dev:
+            cuda_ids = gpu_device_to_cuda_indices(gpu_dev)
+            if cuda_ids:
+                env_prefix = f"CUDA_VISIBLE_DEVICES={cuda_ids} "
+
         # 后台启动，日志落盘
-        run_cmd = f"nohup {cmd} > /tmp/vllm_server.log 2>&1 &"
+        run_cmd = f"nohup {env_prefix}{cmd} > /tmp/vllm_server.log 2>&1 &"
         result = self.executor.run(run_cmd, timeout=20)
         if not result.ok:
             return False, L("engine.start_fail", err=f"{result.stdout} {result.stderr}")

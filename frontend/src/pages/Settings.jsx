@@ -18,6 +18,8 @@ const EMPTY = {
   service_port: 8080,
   // llama.cpp 的 GPU 后端：auto 按显卡自动选（NVIDIA→CUDA、AMD/Intel→Vulkan）
   llama_backend: 'auto',
+  // 指定 GPU 设备（多卡/异构双卡场景，如 Vulkan1 / ROCm0 / CUDA0 / 0）；空串表示自动
+  gpu_device: '',
 }
 
 const OS_OPTIONS = [
@@ -92,6 +94,11 @@ export default function Settings({ targets, onSaved, onChanged }) {
   const [testResult, setTestResult] = useState(null)
   const [localOs, setLocalOs] = useState('')
   const [engines, setEngines] = useState([])
+  // 多卡/异构双卡 GPU 设备探测列表（支持保存前探测）
+  const [gpuDevices, setGpuDevices] = useState([])
+  const [detectingGpus, setDetectingGpus] = useState(false)
+  const [gpuHint, setGpuHint] = useState('')
+  const [gpuMsg, setGpuMsg] = useState('')
 
   function set(k, v) {
     setForm(f => ({ ...f, [k]: v }))
@@ -131,12 +138,37 @@ export default function Settings({ targets, onSaved, onChanged }) {
   function edit(tg) {
     setForm({ ...EMPTY, ...tg, password: '', id: tg.id })
     setTestResult(null)
+    setGpuDevices([]); setGpuHint(''); setGpuMsg('')
   }
 
   // 清空表单，回到「新增一台机器」
   function reset() {
     setForm({ ...EMPTY })
     setTestResult(null)
+    setGpuDevices([]); setGpuHint(''); setGpuMsg('')
+  }
+
+  async function detectGpus() {
+    setDetectingGpus(true)
+    setGpuHint('')
+    setGpuMsg('')
+    try {
+      const res = await fetch('/api/target/devices', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(form),
+      })
+      const d = await res.json()
+      const list = d.devices || []
+      setGpuDevices(list)
+      setGpuHint(d.hint || '')
+      if (!d.ok) setGpuMsg(d.message || t('settings.gpuDetectFail'))
+      else if (list.length === 0) setGpuMsg(t('settings.gpuDetectEmpty'))
+    } catch (e) {
+      setGpuMsg(String(e))
+    } finally {
+      setDetectingGpus(false)
+    }
   }
 
   async function test() {
@@ -328,6 +360,76 @@ export default function Settings({ targets, onSaved, onChanged }) {
             onChange={e => set('engine_path', e.target.value)}
           />
         </Field>
+
+        {(form.engine_type === 'llama_cpp' || form.engine_type === 'vllm') && (
+          <Field label={t('settings.gpuDevice')} hint={t('settings.gpuDeviceHint')}>
+            <div className="flex gap-2">
+              <input
+                className={inputCls}
+                placeholder={
+                  form.engine_type === 'vllm'
+                    ? t('settings.gpuPlaceholderVllm')
+                    : t('settings.gpuPlaceholder')
+                }
+                value={form.gpu_device || ''}
+                onChange={e => set('gpu_device', e.target.value)}
+              />
+              <button
+                type="button"
+                onClick={detectGpus}
+                disabled={detectingGpus}
+                className="px-3 py-2 rounded-lg border border-blue/50 text-blue text-xs font-semibold whitespace-nowrap hover:bg-blue/10 disabled:opacity-40 transition"
+              >
+                {detectingGpus ? t('settings.gpuDetecting') : t('settings.gpuDetect')}
+              </button>
+            </div>
+            {gpuDevices.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 mt-2">
+                <button
+                  type="button"
+                  onClick={() => set('gpu_device', '')}
+                  className={`px-2.5 py-1 rounded text-xs border transition ${
+                    !(form.gpu_device || '')
+                      ? 'border-blue bg-blue/20 text-blue'
+                      : 'border-gray/40 text-gray hover:bg-gray/10'
+                  }`}
+                >
+                  {t('settings.gpuAuto')}
+                </button>
+                {gpuDevices.map(dev => {
+                  const active = (form.gpu_device || '').toLowerCase() === (dev.id || '').toLowerCase()
+                  const vram = dev.total_memory_gb > 0 ? ` (${dev.total_memory_gb}G)` : ''
+                  return (
+                    <button
+                      key={`${dev.source}-${dev.id}-${dev.name}`}
+                      type="button"
+                      disabled={dev.selectable === false}
+                      onClick={() => set('gpu_device', dev.id)}
+                      className={`px-2.5 py-1 rounded text-xs border transition text-left ${
+                        dev.selectable === false
+                          ? 'border-gray/25 text-gray/50 cursor-not-allowed'
+                          : active
+                            ? 'border-blue bg-blue/20 text-blue'
+                            : 'border-gray/40 text-fg/85 hover:bg-gray/10'
+                      }`}
+                    >
+                      <span className="font-mono font-semibold">{dev.id}</span> · {dev.name}{vram}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+            {gpuHint && (
+              <div className="mt-2 p-2.5 rounded-lg bg-yellow/10 text-yellow text-xs border border-yellow/30 flex items-start gap-1.5">
+                <span className="mt-0.5 shrink-0"><IconAlert size={13} /></span>
+                <span>{gpuHint}</span>
+              </div>
+            )}
+            {gpuMsg && (
+              <div className="mt-1.5 text-xs text-gray">{gpuMsg}</div>
+            )}
+          </Field>
+        )}
 
         <Field
           label={t('settings.modelsDir')}

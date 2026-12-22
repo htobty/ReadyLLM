@@ -863,4 +863,18 @@ MESSAGES = {
         "zh": "CPU {cores} 核 → threads={threads}",
         "en": "CPU has {cores} cores → threads={threads}",
     },
+
+    # ==================== GPU 设备选择（issue #10） ====================
+    "gpu.hint.cuda_build_has_amd": {
+        "zh": "当前 llama-server 是 CUDA 构建，仅可见 NVIDIA 卡；本机还检测到 AMD/Intel 卡，如需使用请将后端改为 Vulkan 或 ROCm 并重新安装对应构建。",
+        "en": "Current llama-server is a CUDA build (NVIDIA only). An AMD/Intel GPU was also detected on this machine — switch the llama.cpp backend to Vulkan or ROCm and install that build to use it.",
+    },
+    "gpu.hint.need_vulkan_or_rocm": {
+        "zh": "请先安装并配置支持该显卡的 llama-server 构建（AMD/Intel 选 Vulkan 或 ROCm），之后重新探测以获取准确的 --device 名称。",
+        "en": "Install and configure a llama-server build that supports this GPU (Vulkan or ROCm for AMD/Intel), then detect again to obtain the exact --device name.",
+    },
+    "tune.log.gpu_device": {
+        "zh": "已指定测试 GPU: {device}",
+        "en": "Selected benchmark GPU: {device}",
+    },
 }

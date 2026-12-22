@@ -43,6 +43,113 @@ function CtxPicker({ value, onChange }) {
   )
 }
 
+// GPU 设备选择器（多卡/异构双卡，如 Windows NVIDIA + AMD，可按次切换测试卡）
+function GpuPicker({ targetId, value, onChange }) {
+  const { t } = useI18n()
+  const [devices, setDevices] = useState([])
+  const [loading, setLoading] = useState(false)
+  const [hint, setHint] = useState('')
+
+  async function refresh() {
+    if (!targetId) return
+    setLoading(true)
+    setHint('')
+    try {
+      const res = await fetch(`/api/target/${targetId}/devices`)
+      const d = await res.json()
+      setDevices(d.devices || [])
+      setHint(d.hint || '')
+    } catch {
+      // 探测失败不阻断调优，允许手填或留空自动
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    setDevices([])
+    setHint('')
+    if (!targetId) return
+    let cancelled = false
+    // 读取目标机默认 gpu_device 并静默探测可用设备
+    Promise.all([
+      fetch('/api/target').then(r => r.json()).catch(() => ({ targets: [] })),
+      fetch(`/api/target/${targetId}/devices`).then(r => r.json()).catch(() => ({ devices: [] })),
+    ]).then(([tData, dData]) => {
+      if (cancelled) return
+      const cur = (tData.targets || []).find(tg => tg.id === targetId)
+      if (cur && typeof cur.gpu_device === 'string') onChange(cur.gpu_device)
+      setDevices(dData.devices || [])
+      setHint(dData.hint || '')
+    })
+    return () => { cancelled = true }
+  }, [targetId])
+
+  return (
+    <div className="mb-4">
+      <div className="flex items-center justify-between mb-2">
+        <label className="block text-gray text-sm">{t('tune.gpuDevice')}</label>
+        <button
+          type="button"
+          onClick={refresh}
+          disabled={loading}
+          className="text-xs text-blue hover:underline disabled:opacity-40"
+        >
+          {loading ? t('tune.gpuDetecting') : t('tune.gpuRefresh')}
+        </button>
+      </div>
+      {devices.length > 0 && (
+        <div className="flex flex-wrap gap-1.5 mb-2">
+          <button
+            type="button"
+            onClick={() => onChange('')}
+            className={`px-2.5 py-1 rounded-lg text-xs border transition ${
+              !(value || '')
+                ? 'border-blue bg-blue/20 text-blue'
+                : 'border-gray/40 text-gray hover:bg-gray/10'
+            }`}
+          >
+            {t('tune.gpuAuto')}
+          </button>
+          {devices.map(dev => {
+            const active = (value || '').toLowerCase() === (dev.id || '').toLowerCase()
+            const vram = dev.total_memory_gb > 0 ? ` (${dev.total_memory_gb}G)` : ''
+            return (
+              <button
+                key={`${dev.source}-${dev.id}-${dev.name}`}
+                type="button"
+                disabled={dev.selectable === false}
+                onClick={() => onChange(dev.id)}
+                className={`px-2.5 py-1 rounded-lg text-xs border transition ${
+                  dev.selectable === false
+                    ? 'border-gray/25 text-gray/50 cursor-not-allowed'
+                    : active
+                      ? 'border-blue bg-blue/20 text-blue'
+                      : 'border-gray/40 text-fg/85 hover:bg-gray/10'
+                }`}
+              >
+                <span className="font-mono font-semibold">{dev.id}</span> · {dev.name}{vram}
+              </button>
+            )
+          })}
+        </div>
+      )}
+      <input
+        value={value || ''}
+        onChange={e => onChange(e.target.value)}
+        placeholder={t('tune.gpuCustomPlaceholder')}
+        className="w-full bg-bg border border-gray/40 rounded-lg px-3 py-1.5 text-fg text-sm font-mono"
+      />
+      {hint && (
+        <div className="mt-2 p-2 rounded-lg bg-yellow/10 text-yellow text-xs border border-yellow/30 flex items-start gap-1.5">
+          <span className="mt-0.5 shrink-0"><IconAlert size={13} /></span>
+          <span>{hint}</span>
+        </div>
+      )}
+    </div>
+  )
+}
+
 const DEFAULT_BASELINE = {
   'spec-type': 'draft-mtp',
   'cache-type-k': 'q4_0',
@@ -59,6 +166,7 @@ function AutoTune({ targetId }) {
   const [selected, setSelected] = useState('')
   const [goal, setGoal] = useState('latency')
   const [ctxSize, setCtxSize] = useState(8192)
+  const [gpuDevice, setGpuDevice] = useState('')
   const [useBaseline, setUseBaseline] = useState(true)
   // 试启动预检：默认关。校准值实测不稳（同配置两次差 17%），默认只当参考、
   // 不拦任何组合；勾上后每组候选先真启动一次，起得来才参赛（会明显变慢）。
@@ -112,6 +220,7 @@ function AutoTune({ targetId }) {
           if (j.model) setSelected(j.model)
           if (j.ctx_size) setCtxSize(j.ctx_size)
           if (j.goal) setGoal(j.goal)
+          if (typeof j.gpu_device === 'string') setGpuDevice(j.gpu_device)
           setLogs(j.last_logs || [])
           resumePoll(j.job_id)
         }
@@ -133,6 +242,7 @@ function AutoTune({ targetId }) {
         goal,
         baseline_cfg: useBaseline ? DEFAULT_BASELINE : null,
         vram_precheck: vramPrecheck,
+        gpu_device: gpuDevice,
       }),
     })
     const d = await res.json()
@@ -187,6 +297,8 @@ function AutoTune({ targetId }) {
 
         <label className="block text-gray text-sm mb-2">{t('tune.ctxLabel')}</label>
         <CtxPicker value={ctxSize} onChange={setCtxSize} />
+
+        <GpuPicker targetId={targetId} value={gpuDevice} onChange={setGpuDevice} />
 
         <label className="block text-gray text-sm mb-2">{t('tune.goalLabel')}</label>
         <div className="grid grid-cols-3 gap-3 mb-4">
@@ -284,6 +396,7 @@ function AITune({ targetId }) {
   const [models, setModels] = useState([])
   const [selected, setSelected] = useState('')
   const [ctxSize, setCtxSize] = useState(8192)
+  const [gpuDevice, setGpuDevice] = useState('')
   const [goal, setGoal] = useState('latency')
   const [userDesc, setUserDesc] = useState('')
 
@@ -376,6 +489,7 @@ function AITune({ targetId }) {
           if (j.model) setSelected(j.model)
           if (j.ctx_size) setCtxSize(j.ctx_size)
           if (j.goal) setGoal(j.goal)
+          if (typeof j.gpu_device === 'string') setGpuDevice(j.gpu_device)
           setLogs(j.last_logs || [])
           resumePoll(j.job_id)
         }
@@ -414,6 +528,7 @@ function AITune({ targetId }) {
       body: JSON.stringify({
         target_id: targetId, model: selected,
         ctx_size: ctxSize, goal, user_desc: userDesc,
+        gpu_device: gpuDevice,
       }),
     })
     const d = await res.json()
@@ -489,6 +604,8 @@ function AITune({ targetId }) {
 
         <label className="block text-gray text-sm mb-2">{t('tune.ctxLabel')}</label>
         <CtxPicker value={ctxSize} onChange={setCtxSize} />
+
+        <GpuPicker targetId={targetId} value={gpuDevice} onChange={setGpuDevice} />
 
         <label className="block text-gray text-sm mb-2">{t('tune.goalLabel')}</label>
         <div className="grid grid-cols-3 gap-3 mb-4">

@@ -25,6 +25,7 @@ class AITuneRequest(BaseModel):
     ctx_size: int = 8192
     goal: str = "latency"       # latency | throughput | prefill
     user_desc: str = ""         # 用户场景描述（可选）
+    gpu_device: Optional[str] = None  # 本次调优指定的 GPU 设备；None 则沿用目标机配置
 
 
 @router.get("/config")
@@ -77,6 +78,7 @@ def start(req: AITuneRequest):
     """启动 AI Agent 调优任务"""
     return ai_tuner.start_ai_tune(
         req.target_id, req.model, req.ctx_size, req.goal, req.user_desc,
+        req.gpu_device,
     )
 
 

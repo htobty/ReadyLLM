@@ -209,7 +209,7 @@ def _args_list(cfg: dict, target: Target, ctx_size: int) -> List[str]:
 _LIVE_CFG_KEYS = {
     "n-gpu-layers", "cache-type-k", "cache-type-v", "batch-size", "ubatch-size",
     "spec-type", "spec-draft-n-max", "spec-draft-n-min", "spec-draft-p-min",
-    "threads", "threads-batch", "tensor-split", "split-mode", "main-gpu",
+    "threads", "threads-batch", "tensor-split", "split-mode", "main-gpu", "device",
     "no-kv-offload", "mlock", "no-mmap",
 }
 
@@ -221,6 +221,7 @@ _LIVE_CFG_ALIAS = {
     "b": "batch-size", "ub": "ubatch-size",
     "t": "threads", "tb": "threads-batch",
     "sm": "split-mode", "mg": "main-gpu",
+    "dev": "device",
 }
 
 
@@ -337,9 +338,34 @@ class _Vram:
 def _gpu_mem_used_gb(executor: Executor, target: Target) -> float:
     """目标机 GPU 已用显存 GB；读不到返回 0.0
 
-    多卡统一取 **最大值**（不是求和）：tuner 的所有候选都只往单卡装，
-    用累加值会把两张卡的空闲显存当成一块连续空间，判据整体失真。
+    - 指定了 gpu_device（如 Vulkan1 / ROCm0 / CUDA1）时，只看该卡显存，绝不把
+      旁边跑 Stable Diffusion 等其它负载的 NVIDIA 卡显存混算进来（issue #10）。
+    - 未指定时保持原多卡取最大单卡口径。
     """
+    from .collectors import sanitize_gpu_device, gpu_device_to_cuda_indices, resolve_selected_gpu
+    dev = sanitize_gpu_device(getattr(target, "gpu_device", ""))
+    if dev:
+        cuda_ids = gpu_device_to_cuda_indices(dev)
+        if cuda_ids:
+            first_idx = cuda_ids.split(",")[0]
+            r = executor.run(
+                f"nvidia-smi -i {first_idx} --query-gpu=memory.used --format=csv,noheader,nounits",
+                timeout=8,
+            )
+            vals = [float(x) for x in r.stdout.split() if x.strip().isdigit()]
+            if vals:
+                return round(vals[0] / 1024, 2)
+            return 0.0
+        # 非 CUDA 设备（如 Vulkan1 / ROCm0 AMD 卡）：严禁读 nvidia-smi，改从
+        # llama-server --list-devices 的 (total - free) 推算，拿不到返回 0.0
+        sel = resolve_selected_gpu(executor, target)
+        if sel:
+            tot = float(sel.get("total_memory_gb") or 0)
+            free = float(sel.get("free_memory_gb") or 0)
+            if tot > 0 and free > 0 and tot >= free:
+                return round(tot - free, 2)
+        return 0.0
+
     r = executor.run(
         "nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits", timeout=8)
     vals = [float(x) for x in r.stdout.split() if x.strip().isdigit()]
@@ -960,16 +986,22 @@ def _fine_search(executor, target, engine, model_path, ctx_size,
 
 def start_tune(target_id: str, model: str, ctx_size: int = 8192,
                goal: str = "latency", baseline_cfg: Optional[dict] = None,
-               model_size_gb: float = 0.0, vram_precheck: bool = False) -> dict:
+               model_size_gb: float = 0.0, vram_precheck: bool = False,
+               gpu_device: Optional[str] = None) -> dict:
     """启动两阶段调优任务。
     baseline_cfg：用户原始参数（dict），作为基线先测一组对比。
     model_size_gb：模型大小，用于显存预检；缺省按 0 跳过预检。
+    gpu_device：本次调优临时覆盖的 GPU 设备（None 则沿用 target.gpu_device）。
     """
+    from dataclasses import replace as _dc_replace
+    from .collectors import sanitize_gpu_device
     # 后台线程不继承请求上下文，先捕获发起时的界面语言，进 worker 再设回去
     lang = get_lang()
     target = get_target(target_id)
     if not target:
         return {"ok": False, "message": L("tune.err.no_target")}
+    if gpu_device is not None:
+        target = _dc_replace(target, gpu_device=sanitize_gpu_device(gpu_device))
     if not target.engine_path:
         return {"ok": False, "message": L("tune.err.no_engine")}
     if getattr(target, "engine_type", "llama_cpp") != "llama_cpp":
@@ -979,11 +1011,12 @@ def start_tune(target_id: str, model: str, ctx_size: int = 8192,
     if ctx_size < 1024:
         return {"ok": False, "message": L("tune.err.ctx_small")}
 
+    eff_gpu_device = sanitize_gpu_device(getattr(target, "gpu_device", ""))
     job_id = uuid.uuid4().hex[:8]
     with _LOCK:
         _JOBS[job_id] = {
             "job_id": job_id, "target_id": target_id, "model": model,
-            "ctx_size": ctx_size, "goal": goal,
+            "ctx_size": ctx_size, "goal": goal, "gpu_device": eff_gpu_device,
             "status": "running", "logs": [], "results": [],
             "baseline": None, "best": None, "error": "",
         }
@@ -1017,6 +1050,8 @@ def start_tune(target_id: str, model: str, ctx_size: int = 8192,
             _append_log(job_id, L("tune.log.hw", vram=f"{gpu_vram_gb:.1f}", model=model,
                                   size=f"{model_size_gb:.1f}", ctx=ctx_size,
                                   goal=goal_label(goal)))
+            if eff_gpu_device:
+                _append_log(job_id, L("tune.log.gpu_device", device=eff_gpu_device))
             all_results = []
             baseline_gpu_ok = False
 
@@ -1027,12 +1062,17 @@ def start_tune(target_id: str, model: str, ctx_size: int = 8192,
             if baseline_cfg is not None:
                 live = _read_live_cfg(executor, target)
                 if live:
-                    base_cfg = live
+                    base_cfg = dict(live)
+                    # 若本次明确指定了 gpu_device，清除线上进程残留的旧 --device，由适配器统一注入选中卡
+                    if eff_gpu_device:
+                        base_cfg.pop("device", None)
                     _append_log(job_id, L(
                         "tune.log.baseline_live",
                         cfg=" ".join(f"{k}={v}" for k, v in base_cfg.items())))
                 else:
-                    base_cfg = baseline_cfg
+                    base_cfg = dict(baseline_cfg)
+                    if eff_gpu_device:
+                        base_cfg.pop("device", None)
 
             if base_cfg:
                 _append_log(job_id, L("tune.log.baseline_test"))
@@ -1135,12 +1175,34 @@ def _get_model_size_gb(executor: Executor, target: Target, model_path: str) -> f
 
 
 def _get_gpu_vram(executor: Executor, target: Target) -> float:
-    """单卡显存上限（GB）——多卡取**最大单卡**，与 _gpu_mem_used_gb 同口径。
+    """单卡显存上限（GB）——指定 gpu_device 时取该卡显存，否则多卡取**最大单卡**。
 
-    不直接信任 `_detect_gpu_static`：它按 `split(",")` 拆 nvidia-smi 的 CSV，
-    而多卡时输出是多行，第二行的卡名会被当成 driver_version。tuner 的每个候选
-    都只往一张卡上装，所以这里也只看单卡、取最大值，不做求和。
+    - 指定了 gpu_device（如 Vulkan1 / ROCm0 / CUDA1）时优先取选中设备的真实显存，
+      避免双异构卡（NVIDIA + AMD）机器把另一张 N 卡的 nvidia-smi 显存张冠李戴。
+    - 未指定时保持原逻辑：先查 nvidia-smi 最大单卡，再回落静态检测。
     """
+    from .collectors import sanitize_gpu_device, gpu_device_to_cuda_indices, resolve_selected_gpu
+    dev = sanitize_gpu_device(getattr(target, "gpu_device", ""))
+    if dev:
+        sel = resolve_selected_gpu(executor, target)
+        if sel and float(sel.get("total_memory_gb") or 0) > 0:
+            return float(sel["total_memory_gb"])
+        cuda_ids = gpu_device_to_cuda_indices(dev)
+        if cuda_ids:
+            first_idx = cuda_ids.split(",")[0]
+            r = executor.run(
+                f"nvidia-smi -i {first_idx} --query-gpu=memory.total --format=csv,noheader,nounits",
+                timeout=8,
+            )
+            for tok in r.stdout.split():
+                try:
+                    return round(float(tok) / 1024, 2)
+                except ValueError:
+                    continue
+        # 明确指定了非 CUDA 设备但未能读出显存时，不误拿另一张 N 卡的 nvidia-smi 冒充
+        if not cuda_ids:
+            return 0.0
+
     r = executor.run(
         "nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits", timeout=8)
     totals = []
